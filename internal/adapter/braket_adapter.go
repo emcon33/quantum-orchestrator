@@ -2,9 +2,11 @@ package adapter
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"strings"
+	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/braket"
 	brakettypes "github.com/aws/aws-sdk-go-v2/service/braket/types"
@@ -18,9 +20,9 @@ func init() {
 
 // BraketAdapter implements Provider for Amazon Braket.
 type BraketAdapter struct {
-	client   *braket.Client
-	region   string
-	project  string
+	client  *braket.Client
+	region  string
+	project string
 }
 
 // NewBraketAdapter creates a BraketAdapter from credentials.
@@ -39,35 +41,35 @@ func NewBraketAdapter(creds map[string]string) (*BraketAdapter, error) {
 	client := braket.NewFromConfig(cfg)
 
 	return &BraketAdapter{
-		client:   client,
-		region:   region,
-		project:  creds["project"],
+		client:  client,
+		region:  region,
+		project: creds["project"],
 	}, nil
 }
 
 func (a *BraketAdapter) Name() string { return "aws-braket" }
 
 func (a *BraketAdapter) SubmitJob(ctx context.Context, spec JobSpec) (*JobHandle, error) {
+	// Build the Braket IR action. OpenQASM 3 is "amazon-braket-circuit-asl".
+	action := map[string]any{
+		"ir":     spec.Circuit,
+		"irType": "amazon-braket-circuit-asl",
+	}
+	if len(spec.Parameters) > 0 {
+		action["inputParameters"] = spec.Parameters
+	}
+	actionJSON, err := json.Marshal(action)
+	if err != nil {
+		return nil, fmt.Errorf("braket: encode action: %w", err)
+	}
+
 	input := &braket.CreateQuantumTaskInput{
-		DeviceArn:    a.deviceARN(spec.DeviceID),
-		Shots:        int32(spec.Shots),
-		Parallelism:  brakettypes.ParallelismLevelSingle,
-	}
-
-	// Build the OpenQASM task specification.
-	ov := &braket.OpenQASMTasksSpecification{
-		Source: &spec.Circuit,
-	}
-	input.TaskSpec = &braket.TaskSpecification{
-		OpenQASMTasksSpecification: ov,
-	}
-
-	// Result destination.
-	if spec.ResultBucket != "" {
-		s3Location := &braket.S3DataSource{
-			BucketName: &spec.ResultBucket,
-		}
-		input.OutputS3Uri = &spec.ResultBucket
+		Action:            aws.String(string(actionJSON)),
+		ClientToken:       aws.String(clientToken()),
+		DeviceArn:         aws.String(a.deviceARN(spec.DeviceID)),
+		Shots:             aws.Int64(int64(spec.Shots)),
+		OutputS3Bucket:    aws.String(spec.ResultBucket),
+		OutputS3KeyPrefix: aws.String("quantum-orchestrator"),
 	}
 
 	output, err := a.client.CreateQuantumTask(ctx, input)
@@ -75,32 +77,35 @@ func (a *BraketAdapter) SubmitJob(ctx context.Context, spec JobSpec) (*JobHandle
 		return nil, fmt.Errorf("braket: create quantum task: %w", err)
 	}
 
+	arn := ""
+	if output.QuantumTaskArn != nil {
+		arn = *output.QuantumTaskArn
+	}
 	return &JobHandle{
-		ProviderJobID: *output.QuantumTaskArn,
-		ResourceID:    *output.QuantumTaskArn,
+		ProviderJobID: arn,
+		ResourceID:    arn,
 		Provider:      a.Name(),
 	}, nil
 }
 
 func (a *BraketAdapter) GetStatus(ctx context.Context, handle *JobHandle) (*JobStatus, error) {
 	output, err := a.client.GetQuantumTask(ctx, &braket.GetQuantumTaskInput{
-		QuantumTaskArn: &handle.ProviderJobID,
+		QuantumTaskArn: aws.String(handle.ProviderJobID),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("braket: get task status: %w", err)
 	}
 
-	phase, _ := mapBraketStatus(output.Status)
 	return &JobStatus{
-		Phase:   phase,
+		Phase:   mapBraketStatus(output.Status),
 		Message: fmt.Sprintf("braket task %s", output.Status),
 	}, nil
 }
 
 func (a *BraketAdapter) CancelJob(ctx context.Context, handle *JobHandle) error {
-	_, err := a.client.UpdateQuantumTask(ctx, &braket.UpdateQuantumTaskInput{
-		QuantumTaskArn: &handle.ProviderJobID,
-		NewStatus:      brakettypes.QuantumTaskStatusCancelled,
+	_, err := a.client.CancelQuantumTask(ctx, &braket.CancelQuantumTaskInput{
+		ClientToken:    aws.String(clientToken()),
+		QuantumTaskArn: aws.String(handle.ProviderJobID),
 	})
 	if err != nil {
 		return fmt.Errorf("braket: cancel task: %w", err)
@@ -109,9 +114,10 @@ func (a *BraketAdapter) CancelJob(ctx context.Context, handle *JobHandle) error 
 }
 
 func (a *BraketAdapter) GetResults(ctx context.Context, handle *JobHandle) (*Results, error) {
-	// In production, read from S3. For now, return a placeholder.
+	// In production, read the counts from S3 (OutputS3Bucket/OutputS3Directory)
+	// and parse them. For now, return an empty placeholder.
 	return &Results{
-		Counts:       map[string]int{},
+		Counts:        map[string]int{},
 		ShotsExecuted: 0,
 	}, nil
 }
@@ -122,17 +128,14 @@ func (a *BraketAdapter) ListDevices(ctx context.Context) ([]Device, error) {
 		return nil, fmt.Errorf("braket: list devices: %w", err)
 	}
 
-	var devices []Device
-	for _, d := range output.Results {
-		if d == nil {
-			continue
-		}
+	devices := make([]Device, 0, len(output.Devices))
+	for _, d := range output.Devices {
 		devices = append(devices, Device{
-			ID:        *d.DeviceArn,
+			ID:        valueOrEmpty(d.DeviceArn),
 			Name:      valueOrEmpty(d.DeviceName),
 			Provider:  a.Name(),
-			Simulator: strings.Contains(*d.DeviceArn, "sv") || strings.Contains(*d.DeviceArn, "dm") || strings.Contains(*d.DeviceArn, "tn"),
-			Available: true,
+			Simulator: d.DeviceType == brakettypes.DeviceTypeSimulator,
+			Available: d.DeviceStatus == brakettypes.DeviceStatusOnline,
 		})
 	}
 	return devices, nil
@@ -152,18 +155,20 @@ func (a *BraketAdapter) deviceARN(deviceID string) string {
 	return "arn:aws:braket:" + a.region + ":000000000000:device/" + deviceID
 }
 
-func mapBraketStatus(s brakettypes.QuantumTaskStatus) (JobPhase, error) {
+func mapBraketStatus(s brakettypes.QuantumTaskStatus) JobPhase {
 	switch s {
-	case brakettypes.QuantumTaskStatusCREATED, brakettypes.QuantumTaskStatusENVIRONMENT_SETUP:
-		return PhasePending, nil
-	case brakettypes.QuantumTaskStatusENVIRONMENT_READY, brakettypes.QuantumTaskStatusRUNNING:
-		return PhaseRunning, nil
-	case brakettypes.QuantumTaskStatusCOMPLETED:
-		return PhaseCompleted, nil
-	case brakettypes.QuantumTaskStatusFAILED, brakettypes.QuantumTaskStatusCANCELLED:
-		return PhaseFailed, nil
+	case brakettypes.QuantumTaskStatusCreated, brakettypes.QuantumTaskStatusQueued:
+		return PhaseQueued
+	case brakettypes.QuantumTaskStatusRunning:
+		return PhaseRunning
+	case brakettypes.QuantumTaskStatusCompleted:
+		return PhaseCompleted
+	case brakettypes.QuantumTaskStatusFailed,
+		brakettypes.QuantumTaskStatusCancelled,
+		brakettypes.QuantumTaskStatusCancelling:
+		return PhaseFailed
 	default:
-		return PhaseQueued, nil
+		return PhasePending
 	}
 }
 
@@ -174,4 +179,6 @@ func valueOrEmpty(s *string) string {
 	return *s
 }
 
-func aws(v string) *string { return &v }
+func clientToken() string {
+	return fmt.Sprintf("quantum-orchestrator-%d", time.Now().UnixNano())
+}

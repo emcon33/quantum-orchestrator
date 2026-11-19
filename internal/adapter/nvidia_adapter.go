@@ -2,7 +2,6 @@ package adapter
 
 import (
 	"context"
-	"fmt"
 )
 
 func init() {

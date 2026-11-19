@@ -45,7 +45,6 @@ func (r *QuantumJobReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 // Reconcile is the main reconcile loop.
 func (r *QuantumJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
 
 	// 1. Fetch the QuantumJob
 	job := &quantumv1alpha1.QuantumJob{}

@@ -12,6 +12,9 @@ import (
 //   - QPU + Quantum System Controller (QSC) + GPU host
 //   - cudaq::device_call for microsecond-latency GPU callbacks
 //   - Demonstrated: Quantinuum Helios + NVIDIA GH200 (5.4x error rate improvement)
+//
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
 type NVQLinkLogicalQPU struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

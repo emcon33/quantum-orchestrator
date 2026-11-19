@@ -3,18 +3,25 @@
 package main
 
 import (
+	"context"
 	"flag"
+	"fmt"
 	"os"
+	"sync"
 
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	quantumv1alpha1 "github.com/quantum-orchestrator/quantum-orchestrator/api/v1alpha1"
+	"github.com/quantum-orchestrator/quantum-orchestrator/internal/adapter"
 	"github.com/quantum-orchestrator/quantum-orchestrator/internal/controller"
 )
 
@@ -79,19 +86,73 @@ func main() {
 	}
 }
 
-// newProviderCache creates a simple in-memory provider cache.
-func newProviderCache(client interface{ Get(interface{}, interface{}, interface{}) error }) providerCache {
-	return &simpleProviderCache{}
-}
-
+// providerCache satisfies controller.ProviderCache: it resolves a provider
+// adapter by name for a given namespace.
 type providerCache interface {
-	Get(ctx interface{}, name string, namespace string) (interface{}, error)
+	Get(ctx context.Context, name string, namespace string) (adapter.Provider, error)
 }
 
-type simpleProviderCache struct{}
+// simpleProviderCache resolves credentials from a Kubernetes Secret (referenced
+// by a QuantumProviderBinding in the job's namespace) and caches the resulting
+// adapter instance per namespace/provider.
+type simpleProviderCache struct {
+	client client.Client
+	mu     sync.Mutex
+	byKey  map[string]adapter.Provider
+}
 
-func (s *simpleProviderCache) Get(ctx interface{}, name string, namespace string) (interface{}, error) {
-	// In production: look up QuantumProviderBinding, resolve credentials,
-	// create adapter via adapter.New(name, creds).
-	return nil, nil
+func newProviderCache(c client.Client) providerCache {
+	return &simpleProviderCache{client: c, byKey: map[string]adapter.Provider{}}
+}
+
+func (s *simpleProviderCache) Get(ctx context.Context, name, namespace string) (adapter.Provider, error) {
+	key := namespace + "/" + name
+
+	s.mu.Lock()
+	if p, ok := s.byKey[key]; ok {
+		s.mu.Unlock()
+		return p, nil
+	}
+	s.mu.Unlock()
+
+	creds, err := s.resolveCredentials(ctx, name, namespace)
+	if err != nil {
+		return nil, err
+	}
+
+	p, err := adapter.New(name, creds)
+	if err != nil {
+		return nil, fmt.Errorf("provider %q: %w", name, err)
+	}
+
+	s.mu.Lock()
+	s.byKey[key] = p
+	s.mu.Unlock()
+	return p, nil
+}
+
+func (s *simpleProviderCache) resolveCredentials(ctx context.Context, name, namespace string) (map[string]string, error) {
+	bindings := &quantumv1alpha1.QuantumProviderBindingList{}
+	if err := s.client.List(ctx, bindings, client.InNamespace(namespace)); err != nil {
+		return nil, fmt.Errorf("list QuantumProviderBinding in %s: %w", namespace, err)
+	}
+
+	for i := range bindings.Items {
+		b := &bindings.Items[i]
+		secretName := b.Spec.Credential.SecretRef.Name
+		if secretName == "" {
+			continue
+		}
+		secret := &v1.Secret{}
+		if err := s.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: secretName}, secret); err != nil {
+			return nil, fmt.Errorf("read credential secret %q in %s: %w", secretName, namespace, err)
+		}
+		creds := make(map[string]string, len(secret.Data))
+		for k, val := range secret.Data {
+			creds[k] = string(val)
+		}
+		return creds, nil
+	}
+
+	return nil, fmt.Errorf("no QuantumProviderBinding with a credential Secret found for provider %q in namespace %q", name, namespace)
 }

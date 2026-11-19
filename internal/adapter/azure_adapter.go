@@ -4,9 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"net/url"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 )
 
 func init() {
