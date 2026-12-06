@@ -5,10 +5,13 @@
 Quantum Orchestrator is a Kubernetes Operator that schedules quantum computing jobs (simulations, QPU runs, hybrid quantum-classical pipelines) as first-class workloads alongside CPU/GPU workloads. It supports **AWS Braket**, **Azure Quantum**, **direct QPU providers** (IonQ, Rigetti, Quantinuum, IQM), and **local simulators** through a single, stable CRD API.
 Supporting Deck 
 
-## Architecture https://github.com/emcon33/quantum-orchestrator.pptx/
+## Architecture 
+https://github.com/emcon33/quantum-orchestrator.pptx/
 
 
-<img src="quantum_orchestrator_architecture.png" alt="Quantum Orchestrator Screen Shot" width="400">
+
+
+<img src="quantum_orchestrator_architecture.png" alt="Quantum Orchestrator Screen Shot" width="800">
 
 
 
