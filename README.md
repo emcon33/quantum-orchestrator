@@ -6,6 +6,12 @@ Quantum Orchestrator is a Kubernetes Operator that schedules quantum computing j
 
 ## Architecture
 
+Supporting Deck Link
+
+Architecture Doc 
+<img src="quantum_orchestrator_architecture%2Dv2.png" alt="Quantum Orchestrator Screen Shot" width="400">
+
+
 ```
 ┌─────────────────────────────────────────────────────────────────────────────────┐
 │                    OpenShift / Kubernetes Cluster                               │
